@@ -1538,8 +1538,17 @@ def check_download():
     print()
     print("Download: format_args / parse_progress / friendly_error")
     mp4_args = format_args("mp4")
-    check('format_args("mp4") sets codec:h264:m4a,res:1080',
-          "-S" in mp4_args and "codec:h264:m4a,res:1080" in mp4_args,
+    # The old "-f bv*+ba/b -S codec:h264:m4a,res:1080" downloaded 360p:
+    # bv* let YouTube's muxed 360p file in, and the sort put "has m4a
+    # audio" above resolution. Pin the shape that fixed it.
+    selector = mp4_args[mp4_args.index("-f") + 1] if "-f" in mp4_args \
+        else ""
+    check('format_args("mp4") asks for a video-only H.264 stream first',
+          selector.startswith("bv[vcodec^=avc1]+ba") and
+          "bv*+ba/b" in selector, "got {0!r}".format(mp4_args))
+    check('format_args("mp4") sorts by resolution before anything else',
+          "-S" in mp4_args and
+          mp4_args[mp4_args.index("-S") + 1].startswith("res:"),
           "got {0!r}".format(mp4_args))
     check('format_args("mp4") merges to mp4',
           "--merge-output-format" in mp4_args and "mp4" in mp4_args,
@@ -2202,6 +2211,103 @@ def check_scoreboard_make():
             path = os.path.join(EXPORTS_DIR, export_name)
             if os.path.isfile(path):
                 os.remove(path)
+
+
+def check_ytdlp_freshness():
+    """v1.50.0: the tile showed a weeks-old yt-dlp version while the
+    binary was current (the note was never rewritten after the app
+    restarted mid-update), and an unrecognised failure waited a day for
+    the next update. Offline: fake binaries and a faked subprocess.run,
+    so nothing is ever executed or fetched."""
+    import time as _t
+    import downloader
+    import tools
+    print("Download: yt-dlp version note + update on failure")
+    os.makedirs(tools.BIN_DIR, exist_ok=True)
+    ytdlp_path, deno_path = tools.binary_paths()
+    made = [ytdlp_path, deno_path, tools.STAMP_PATH, tools.VERSION_PATH]
+    for path in (ytdlp_path, deno_path, tools.STAMP_PATH):
+        with open(path, "wb") as fh:
+            fh.write(b"x")
+    with open(tools.VERSION_PATH, "w", encoding="utf-8") as fh:
+        fh.write("2000.01.01")
+    now = _t.time()
+    os.utime(tools.VERSION_PATH, (now - 3600, now - 3600))
+    check("a version note older than the binary is stale",
+          tools.version_cache_stale(ytdlp_path))
+    check("the status line hides a stale version rather than show it",
+          tools.tools_status()["ytdlp_version"] is None,
+          "got {0!r}".format(tools.tools_status()))
+    os.utime(tools.VERSION_PATH, (now + 5, now + 5))
+    check("a fresh version note is shown",
+          tools.tools_status()["ytdlp_version"] == "2000.01.01")
+
+    calls = []
+    real_run = tools.subprocess.run
+
+    def fake_run(args, **kwargs):
+        calls.append(list(args))
+        return subprocess.CompletedProcess(args, 0, "", "")
+    tools.subprocess.run = fake_run
+    try:
+        os.utime(tools.STAMP_PATH, (now - 60, now - 60))
+        changed = tools.update_ytdlp(force=True)
+        check("a forced update a minute after the last is skipped",
+              not calls and changed is False, "calls {0!r}".format(calls))
+        os.utime(tools.STAMP_PATH, (now - 11 * 60, now - 11 * 60))
+        tools.update_ytdlp()
+        check("the daily update still waits a day",
+              not any("-U" in c for c in calls), "calls {0!r}".format(calls))
+        tools.update_ytdlp(force=True)
+        check("a forced update runs after ten minutes",
+              any("-U" in c for c in calls), "calls {0!r}".format(calls))
+    finally:
+        tools.subprocess.run = real_run
+
+    runs = []
+    real_once = downloader._run_once
+    real_update = tools.update_ytdlp
+    unknown = "ERROR: [youtube] abc: nsig extraction failed"
+
+    def fake_once(args, needs_fetch, progress_cb):
+        runs.append(1)
+        return 1, None, unknown
+
+    updates = []
+
+    def fake_update(force=False):
+        # Change the binary, as a real -U does: _download_one retries on
+        # "the binary differs from the one this item started with", so
+        # a lane whose update another lane already ran still retries.
+        updates.append(force)
+        with open(ytdlp_path, "ab") as fh:
+            fh.write(b"y")
+        return True
+    downloader._run_once = fake_once
+    tools.update_ytdlp = fake_update
+    try:
+        res = downloader._download_one("https://youtu.be/SMOKE_X", "mp4",
+                                       ytdlp_path, deno_path, "ffmpeg")
+        check("an unrecognised failure updates yt-dlp and retries once",
+              updates == [True] and len(runs) == 2 and
+              res["state"] == "failed", "updates {0!r} runs {1}".format(
+                  updates, len(runs)))
+        del runs[:]
+        del updates[:]
+        unknown = "ERROR: Private video. Sign in if you've been granted"
+        downloader._download_one("https://youtu.be/SMOKE_X", "mp4",
+                                 ytdlp_path, deno_path, "ffmpeg")
+        check("a private video is not retried or updated",
+              not updates and len(runs) == 1,
+              "updates {0!r} runs {1}".format(updates, len(runs)))
+    finally:
+        downloader._run_once = real_once
+        tools.update_ytdlp = real_update
+    for path in made:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
 
 
 def check_download_retry_and_remove():
@@ -5010,6 +5116,9 @@ def main():
     print()
 
     check_download_retry_and_remove()
+    print()
+
+    check_ytdlp_freshness()
     print()
 
     check_batch_download()

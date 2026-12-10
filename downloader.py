@@ -108,9 +108,26 @@ def format_args(fmt):
     if fmt == "mp3":
         return ["-f", "ba/b", "-x", "--audio-format", "mp3",
                 "--audio-quality", "0"]
-    # mp4 (default): H.264 first, then up to 1080p — ProPresenter's
-    # AVFoundation plays H.264 but not VP9/AV1 packaged in an mp4.
-    return ["-f", "bv*+ba/b", "-S", "codec:h264:m4a,res:1080",
+    # mp4 (default): the highest-resolution H.264 stream (ProPresenter's
+    # AVFoundation plays H.264 but not VP9/AV1 packaged in an mp4), which
+    # on YouTube tops out at 1080p.
+    #
+    # This used to be "-f bv*+ba/b -S codec:h264:m4a,res:1080", and it
+    # quietly downloaded 360p: "bv*" also admits YouTube's one muxed file
+    # (format 18, 360p H.264 + AAC), and the sort ranked "has m4a audio"
+    # ABOVE resolution, so that file beat the 1080p video-only stream
+    # every time it existed. Found on the owner's real downloads.
+    #
+    # Now the selector only ever pairs a video-only H.264 stream with an
+    # audio stream, and resolution leads the sort. The fallbacks run in
+    # order: H.264 with any audio, then a muxed H.264 file, then, for the
+    # rare video YouTube offers in no H.264 at all, the best of anything
+    # rather than refusing it. Stereo AAC is asked for first: some videos
+    # carry a 5.1 AAC track too, and a church desk expects two channels.
+    return ["-f", ("bv[vcodec^=avc1]+ba[ext=m4a][audio_channels<=2]/"
+                   "bv[vcodec^=avc1]+ba[ext=m4a]/bv[vcodec^=avc1]+ba/"
+                   "b[vcodec^=avc1]/bv*+ba/b"),
+            "-S", "res:1080,fps",
             "--merge-output-format", "mp4"]
 
 
@@ -207,6 +224,11 @@ def _download_one(url, fmt, ytdlp_path, deno_path, ffmpeg_path):
     item_started = time.time()
     try:
         args = _build_args(ytdlp_path, url, fmt, deno_path, ffmpeg_path)
+        # Which yt-dlp this item started with. In a batch, the lane that
+        # fails first runs the forced update; the others find it already
+        # done (update_ytdlp says "unchanged" to them). Comparing against
+        # the binary each item began with lets every lane retry.
+        started_with = tools.binary_signature(ytdlp_path)
 
         # A bot-checked attempt is retried after a pause (BOT_CHECK_DELAYS,
         # unchanged and still per-item); any other failure is final on the
@@ -227,6 +249,24 @@ def _download_one(url, fmt, ytdlp_path, deno_path, ffmpeg_path):
                 break
             if not is_bot_check(stderr_text):
                 break
+
+        # A failure we can't name is most often YouTube changing
+        # something that a newer yt-dlp already handles. Waiting for
+        # tomorrow's daily update is no use to a volunteer who needs the
+        # video now, so update on the spot and, if the binary really
+        # changed, try once more. update_ytdlp rate-limits itself, so a
+        # link that is just broken costs one check, not one per retry.
+        if (not (code == 0 and result_path is not None)
+                and classify_error(stderr_text) == "unknown"):
+            tools.update_ytdlp(force=True)
+        if (not (code == 0 and result_path is not None)
+                and classify_error(stderr_text) == "unknown"
+                and tools.binary_signature(ytdlp_path) != started_with):
+            tools.log_line("unrecognised failure — yt-dlp updated, "
+                           "retrying once")
+            attempt_started = time.time()
+            code, result_path, stderr_text = _run_once(
+                args, False, lambda _pct: None)
 
         seconds = round(time.time() - item_started, 1)
 

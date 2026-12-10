@@ -49,6 +49,11 @@ _NETWORK_TIMEOUT = 30
 _UPDATE_TIMEOUT = 60
 _USER_AGENT = "service-visuals (+https://github.com/jimhoggey/ServiceVisuals-App)"
 _UPDATE_INTERVAL = 24 * 60 * 60  # seconds
+# A failed download may force an update check out of turn (see
+# update_ytdlp), but no more often than this — three lanes of a batch
+# failing together must cost one check, not three, and a link that is
+# simply broken must not hammer GitHub on every retry.
+_FORCED_UPDATE_INTERVAL = 10 * 60  # seconds
 _MAX_LOG_BYTES = 256 * 1024
 
 
@@ -328,37 +333,93 @@ def ensure_tools(progress_cb=None, status_cb=None):
     return {"ytdlp": ytdlp_path, "deno": deno_path}
 
 
-def update_ytdlp():
+# One update at a time: the launch-time update and up to three download
+# lanes can all reach update_ytdlp together, and two `-U` runs replacing
+# the same binary at once is a race nobody needs.
+_UPDATE_LOCK = threading.Lock()
+
+
+def binary_signature(path):
+    """(mtime, size) of a binary, or None — enough to tell that `-U`
+    replaced it, without running it."""
+    try:
+        st = os.stat(path)
+        return (st.st_mtime, st.st_size)
+    except OSError:
+        return None
+
+
+def version_cache_stale(ytdlp_path):
+    """True when the binary is newer than the version note beside it.
+
+    v1.49.0's tile read "yt-dlp 2026.10.26" for weeks while the binary
+    on disk was 2026.12.06. The daily `-U` had worked; what failed was
+    writing the note down. The app installed its own update and
+    restarted in the seconds between the two steps, and the restarted
+    app saw "already checked today" and never looked again. Comparing
+    the two files' times catches that, and any other way they drift.
+    """
+    try:
+        return os.path.getmtime(VERSION_PATH) < os.path.getmtime(ytdlp_path)
+    except OSError:
+        return True
+
+
+def update_ytdlp(force=False):
     """Run `<ytdlp> -U` at most once a day, so the feature stays current
     with YouTube without a network round-trip on every single download.
+
+    force=True is for a download that just failed for no reason we
+    recognise, which is usually YouTube changing something that a fresh
+    yt-dlp already handles (the project often ships the fix within a
+    day). It skips the daily wait but still honours
+    _FORCED_UPDATE_INTERVAL. Returns True when the binary on disk
+    actually changed, so the caller knows a retry is worth it.
+
     Never raises — a Sunday-morning self-update hiccup should be
     invisible; yt-dlp keeps working on whatever version is already there.
     """
     ytdlp_path, _ = binary_paths()
     if not os.path.isfile(ytdlp_path):
-        return
-    try:
-        due = time.time() - os.path.getmtime(STAMP_PATH) >= _UPDATE_INTERVAL
-    except OSError:
-        due = True  # no stamp yet
-    if due:
+        return False
+    with _UPDATE_LOCK:
+        interval = _FORCED_UPDATE_INTERVAL if force else _UPDATE_INTERVAL
         try:
-            subprocess.run([ytdlp_path, "-U"], timeout=_UPDATE_TIMEOUT,
-                           capture_output=True, check=False,
-                           **no_console_kwargs())
-        except Exception as exc:
-            log_line("update_ytdlp failed: {0}".format(exc))
-        try:
-            os.makedirs(BIN_DIR, exist_ok=True)
-            with open(STAMP_PATH, "a"):
-                pass
-            os.utime(STAMP_PATH, None)
+            due = time.time() - os.path.getmtime(STAMP_PATH) >= interval
         except OSError:
-            pass
-    # The version may just have changed (or never been recorded); refresh
-    # the cache the status line reads while we are already off the UI path.
-    if due or not os.path.isfile(VERSION_PATH):
-        _ytdlp_version(ytdlp_path, refresh=True, timeout=_UPDATE_TIMEOUT)
+            due = True  # no stamp yet
+        before = binary_signature(ytdlp_path)
+        if due:
+            try:
+                result = subprocess.run(
+                    [ytdlp_path, "-U"], timeout=_UPDATE_TIMEOUT,
+                    capture_output=True, text=True, check=False,
+                    **no_console_kwargs())
+                # Local log only. Without it a failed self-update (say,
+                # antivirus holding yt-dlp.exe on Windows) left no trace
+                # anywhere, and Windows can't be tested from here.
+                if result.returncode != 0:
+                    log_line("yt-dlp -U exited {0}: {1}".format(
+                        result.returncode,
+                        (result.stderr or "").strip()[-300:]))
+            except Exception as exc:
+                log_line("update_ytdlp failed: {0}".format(exc))
+            try:
+                os.makedirs(BIN_DIR, exist_ok=True)
+                with open(STAMP_PATH, "a"):
+                    pass
+                os.utime(STAMP_PATH, None)
+            except OSError:
+                pass
+        changed = binary_signature(ytdlp_path) != before
+        # Refresh the note the status line reads whenever it may be
+        # wrong, while we are already off the UI path. Keyed on the files
+        # themselves rather than on `due`, which is what left v1.49.0's
+        # note stale (see version_cache_stale).
+        if changed or version_cache_stale(ytdlp_path):
+            _ytdlp_version(ytdlp_path, refresh=True,
+                           timeout=_UPDATE_TIMEOUT)
+        return changed
 
 
 # yt-dlp's standalone binary is a PyInstaller onefile: every run unpacks
@@ -416,8 +477,10 @@ def tools_status():
     installed = has_ytdlp or os.path.isfile(deno_path)
     # Cache only — never spawn the binary here (see VERSION_PATH). Until a
     # first download has recorded it, the version is simply unknown.
+    # A note older than the binary is a wrong number, not an old one —
+    # show none until the launch-time update rewrites it.
     version = None
-    if ready:
+    if ready and not version_cache_stale(ytdlp_path):
         try:
             with open(VERSION_PATH, encoding="utf-8") as fh:
                 version = fh.read().strip() or None

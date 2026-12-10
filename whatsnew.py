@@ -29,6 +29,12 @@ INTRO = "Nice. You're up to date."
 # run longer (92/94/106 chars) because they shipped before that guideline
 # was written down — left as-is rather than reworded after the fact.
 NOTES = {
+    "1.50.0": [
+        "YouTube download: MP4s now come in 1080p where YouTube has it. "
+        "Some came out at 360p.",
+        "A download that fails oddly now updates the downloader and "
+        "tries again at once.",
+    ],
     "1.49.0": [
         "YouTube download: TRIM THIS CLIP keeps just the part you need "
         "from a long video.",

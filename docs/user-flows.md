@@ -519,6 +519,26 @@ there is anything on disk to delete, however broken.
   reported it as a YouTube change. All three yt-dlp spawns now suppress
   it, as the renderer already did for ffmpeg.
 
+- v1.50.0 — **MP4 downloads were often 360p**, though the hint promised
+  "up to 1080p". The format sort preferred YouTube's muxed 360p file
+  (it carries AAC audio) over the 1080p video stream. Two of the owner's
+  four most recent downloads were 360p. Now the highest-resolution
+  H.264 stream with stereo AAC is chosen. A real download came out
+  1920x1080 H.264.
+- v1.50.0 — **The status line showed a yt-dlp version weeks old**
+  ("yt-dlp 2026.10.26") while the binary was 2026.12.06. The owner read
+  it as "the downloader isn't updating". The update had worked. The
+  app restarted for its own update between "yt-dlp updated" and "write
+  the version down", and nothing looked again until the next day.
+  The note is now rewritten whenever it is older than the binary. Until
+  then the line shows no number rather than a wrong one. Rule: **a
+  status line must never show a value it can tell is out of date.**
+- v1.50.0 — **A download that failed for a reason we don't recognise
+  told the volunteer to "try again tomorrow"**, waiting for the daily
+  update. That is usually YouTube changing something a newer yt-dlp
+  already handles. Now it updates yt-dlp on the spot (at most once
+  per 10 minutes) and retries once.
+
 **Found, not yet fixed**
 - A GPU-encoder failure on Windows shows raw ffmpeg text rather than a
   sentence a volunteer can act on. Only reachable on Windows, only when

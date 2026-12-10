@@ -85,6 +85,12 @@ while downloading: `Downloading…`; MP3 conversion: `Converting to MP3…`.
 - `update_ytdlp()` — runs `<ytdlp> -U` (60 s timeout) when
   `bin/last-update` is older than 24 h or missing; touches the stamp;
   failures are logged to `<config dir>/download.log` and ignored.
+  Since v1.50.0, `update_ytdlp(force=True)` waits only 10 minutes since
+  the stamp. `_download_one` calls it after an "unknown" failure, then
+  retries once if the binary differs from the one the item started
+  with. Updates are serialised by a lock. The version note is rewritten
+  whenever it is older than the binary, and `tools_status` shows no
+  version while it is stale.
 - `tools_status()` → `{"ready": bool, "ytdlp_version": str|None}`
   (`<ytdlp> --version`, 10 s timeout, only when the file exists).
 - Never write anywhere but `BIN_DIR`, the stamp and `download.log`.
@@ -107,9 +113,13 @@ renderers, registered as type `"download"`:
      --print after_move:filepath
      -o "<EXPORTS_DIR>/%(title).80s-%(id)s.%(ext)s"
    ```
-   - mp4: `-f "bv*+ba/b" -S "codec:h264:m4a,res:1080" --merge-output-format mp4`
-     (H.264 first, then up to 1080p — ProPresenter's AVFoundation plays
-     H.264; it does not play VP9/AV1 in an MP4).
+   - mp4 (since v1.50.0): `-f "bv[vcodec^=avc1]+ba[ext=m4a][audio_channels<=2]/bv[vcodec^=avc1]+ba[ext=m4a]/bv[vcodec^=avc1]+ba/b[vcodec^=avc1]/bv*+ba/b" -S "res:1080,fps" --merge-output-format mp4`
+     — the highest-resolution H.264 stream (1080p on YouTube) with stereo
+     AAC. ProPresenter's AVFoundation plays H.264; it does not play
+     VP9/AV1 in an MP4. The original `-f "bv*+ba/b" -S
+     "codec:h264:m4a,res:1080"` downloaded **360p** whenever YouTube
+     offered its muxed format 18: `bv*` admitted that file and the sort
+     ranked "has m4a audio" above resolution.
    - mp3: `-f "ba/b" -x --audio-format mp3 --audio-quality 0`.
 3. Progress: lines beginning `SV ` carry the percent; map onto the
    remaining 30–100 % (or 0–100 %). Kill the process after 30 minutes.
@@ -159,8 +169,8 @@ Smoke stays **offline** — no network, no binaries:
 (a) validation accepts a `watch?v=`, a `youtu.be/`, a `shorts/` and a
 `music.youtube.com` link and rejects `vimeo.com`, a non-URL, an empty
 string and a 600-char string, with the exact messages; `format` default
-and rejection; (b) `format_args("mp4")` contains `-S` with
-`codec:h264:m4a,res:1080` and `--merge-output-format mp4`;
+and rejection; (b) `format_args("mp4")` asks for a video-only H.264
+stream first, sorts by `res:` first, and has `--merge-output-format mp4`;
 `format_args("mp3")` contains `-x` and `--audio-format mp3`;
 (c) `parse_progress("SV  42.3%")` → 42, non-progress lines → `None`;
 (d) `friendly_error` maps three stderr samples and the fallback;
